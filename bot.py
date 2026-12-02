@@ -21,13 +21,23 @@ COMMANDS = [
     {"command": "santa_finish", "description": "Закрити голосування й розіслати результати"},
 ]
 GROUP_TYPES = {"group", "supergroup"}
+VOTING_KEYBOARD = {"inline_keyboard": [[
+    {"text": "🎁 Беру участь", "callback_data": "yes"},
+    {"text": "Не беру участі", "callback_data": "no"},
+]]}
+OPEN_POLL_TEXT = (
+    "🎄 Граємо в «Таємного Санту»? Оберіть, чи берете участь. "
+    "Якщо Telegram відкриє приватний чат із ботом, натисніть «Розпочати», "
+    "щоб підтвердити участь. Голос можна змінити до закриття."
+)
 
 
 class TelegramError(Exception):
-    def __init__(self, method, code, parameters=None):
+    def __init__(self, method, code, parameters=None, description=""):
         super().__init__(f"{method}: {code}")
         self.code = code
         self.parameters = parameters or {}
+        self.description = description
 
 
 class Telegram:
@@ -53,7 +63,7 @@ class Telegram:
             raise TelegramError(method, "network") from None
 
         if not body.get("ok"):
-            raise TelegramError(method, body.get("error_code"), body.get("parameters"))
+            raise TelegramError(method, body.get("error_code"), body.get("parameters"), body.get("description", ""))
         return body["result"]
 
 
@@ -109,6 +119,21 @@ def draw(user_ids):
 def mention(person):
     label = f'@{person["username"]}' if person["username"] else person["name"]
     return f'<a href="tg://user?id={person["user_id"]}">{html.escape(label)}</a>'
+
+
+def poll_text(names, voting_open):
+    heading = OPEN_POLL_TEXT if voting_open else "🎄 Голосування «Таємного Санти» завершено."
+    lines = [f"{heading}\n\n🎁 Учасники: {len(names)}"]
+    # Reserve room for the overflow notice and count emoji as UTF-16 pairs.
+    remaining = 4096 - len(lines[0].encode("utf-16-le")) // 2 - 40
+    for index, name in enumerate(names):
+        line = "• " + " ".join(name.split())
+        remaining -= 1 + len(line.encode("utf-16-le")) // 2
+        if remaining < 0:
+            lines.append(f"… Ще учасників: {len(names) - index}")
+            break
+        lines.append(line)
+    return "\n".join(lines)
 
 
 class SecretSanta:
@@ -171,23 +196,14 @@ class SecretSanta:
         chat_id = chat["id"]
         current = self.round(chat_id)
         if current and current["status"] == "open":
+            self.refresh_poll(chat_id)
             self.send(chat_id, "Голосування вже відкрите.")
             return
         if current and current["status"] == "sending":
             self.send(chat_id, "Спершу завершіть розсилку командою /santa_finish.")
             return
 
-        keyboard = [[
-            {"text": "🎁 Беру участь", "callback_data": "yes"},
-            {"text": "Не беру участі", "callback_data": "no"},
-        ]]
-        poll = self.send(
-            chat_id,
-            "🎄 Граємо в «Таємного Санту»? Оберіть, чи берете участь. "
-            "Якщо Telegram відкриє приватний чат із ботом, натисніть «Розпочати», "
-            "щоб підтвердити участь. Голос можна змінити до закриття.",
-            reply_markup={"inline_keyboard": keyboard},
-        )
+        poll = self.send(chat_id, poll_text([], voting_open=True), reply_markup=VOTING_KEYBOARD)
         with self.db:
             self.db.execute(
                 """INSERT INTO rounds VALUES (?, ?, ?, 'open')
@@ -195,6 +211,32 @@ class SecretSanta:
                 title = excluded.title, status = 'open'""",
                 (chat_id, poll["message_id"], chat["title"]),
             )
+
+    def edit_poll(self, chat_id, current):
+        names = [
+            row["name"] for row in self.db.execute(
+                "SELECT name FROM votes WHERE chat_id = ? AND participating = 1 ORDER BY name, user_id",
+                (chat_id,),
+            )
+        ]
+        voting_open = current["status"] == "open"
+        try:
+            return self.api.call(
+                "editMessageText", chat_id=chat_id, message_id=current["message_id"],
+                text=poll_text(names, voting_open),
+                reply_markup=VOTING_KEYBOARD if voting_open else {"inline_keyboard": []},
+                link_preview_options={"is_disabled": True},
+            )
+        except TelegramError as error:
+            if error.code == 400 and "message is not modified" in error.description:
+                return None
+            raise
+
+    def refresh_poll(self, chat_id):
+        try:
+            self.edit_poll(chat_id, self.round(chat_id))
+        except TelegramError as error:
+            LOG.warning("%s", error)
 
     def vote(self, callback):
         message = callback.get("message", {})
@@ -208,25 +250,30 @@ class SecretSanta:
             self.answer(callback, "Це голосування вже закрите.")
             return
 
-        if choice == "yes":
-            previous = self.db.execute(
-                "SELECT participating FROM votes WHERE chat_id = ? AND user_id = ?",
-                (chat_id, user["id"]),
-            ).fetchone()
-            if not previous or not previous["participating"]:
-                try:
-                    self.send(user["id"], self.confirmation(current["title"]))
-                except TelegramError as error:
-                    if error.code not in (400, 403):
-                        LOG.warning("%s", error)
-                        self.answer(callback, "Не вдалося підтвердити голос. Спробуйте ще раз.")
-                        return
-                    self.prompt_to_join(callback, chat_id, user["id"])
+        participating = choice == "yes"
+        previous = self.db.execute(
+            "SELECT participating FROM votes WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user["id"]),
+        ).fetchone()
+        was_participating = bool(previous and previous["participating"])
+        if participating and not was_participating:
+            try:
+                self.send(user["id"], self.confirmation(current["title"]))
+            except TelegramError as error:
+                if error.code not in (400, 403):
+                    LOG.warning("%s", error)
+                    self.answer(callback, "Не вдалося підтвердити голос. Спробуйте ще раз.")
                     return
+                self.prompt_to_join(callback, chat_id, user["id"])
+                return
 
-        self.record_vote(chat_id, user, choice == "yes")
-        answer = "Ви берете участь 🎁" if choice == "yes" else "Ви не берете участі."
-        self.answer(callback, answer)
+        self.record_vote(chat_id, user, participating)
+        answer = "Ви берете участь 🎁" if participating else "Ви не берете участі."
+        try:
+            self.answer(callback, answer)
+        finally:
+            if participating != was_participating:
+                self.refresh_poll(chat_id)
 
     def prompt_to_join(self, callback, chat_id, user_id):
         with self.db:
@@ -260,8 +307,12 @@ class SecretSanta:
                       "натисніть «Беру участь» у групі.")
             return
 
-        self.record_vote(pending["chat_id"], user, True)
-        self.send(user["id"], self.confirmation(pending["title"]))
+        chat_id = pending["chat_id"]
+        self.record_vote(chat_id, user, True)
+        try:
+            self.send(user["id"], self.confirmation(pending["title"]))
+        finally:
+            self.refresh_poll(chat_id)
 
     @staticmethod
     def confirmation(title):
@@ -313,12 +364,16 @@ class SecretSanta:
                 self.db.execute("UPDATE rounds SET status = 'sending' WHERE chat_id = ?", (chat_id,))
                 self.db.execute("DELETE FROM pending_votes WHERE chat_id = ?", (chat_id,))
             try:
-                self.api.call(
-                    "editMessageReplyMarkup", chat_id=chat_id, message_id=current["message_id"],
-                    reply_markup={"inline_keyboard": []},
-                )
+                self.edit_poll(chat_id, self.round(chat_id))
             except TelegramError as error:
                 LOG.warning("%s", error)
+                try:
+                    self.api.call(
+                        "editMessageReplyMarkup", chat_id=chat_id, message_id=current["message_id"],
+                        reply_markup={"inline_keyboard": []},
+                    )
+                except TelegramError as markup_error:
+                    LOG.warning("%s", markup_error)
 
         self.deliver(chat_id, current["title"])
 

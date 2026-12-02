@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from bot import SecretSanta, TelegramError, draw, open_database
+from bot import SecretSanta, TelegramError, draw, open_database, poll_text
 
 
 class SecretSantaTest(unittest.TestCase):
@@ -17,6 +17,7 @@ class SecretSantaTest(unittest.TestCase):
         self.addCleanup(lambda: self.db.close())
         self.api = Mock()
         self.deliveries = []
+        self.poll_edits = []
         self.blocked = set()
         self.message_id = 60
         self.api.call.side_effect = self.telegram
@@ -32,6 +33,8 @@ class SecretSantaTest(unittest.TestCase):
                 self.deliveries.append((data["chat_id"], data["text"]))
             self.message_id += 1
             return {"message_id": self.message_id}
+        if method == "editMessageText":
+            self.poll_edits.append(data)
         return True
 
     def command(self, command, user_id=1, chat=None):
@@ -84,18 +87,46 @@ class SecretSantaTest(unittest.TestCase):
         self.command("/santa_start")
         payload = self.pending_payload(2)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM votes").fetchone()[0], 0)
+        self.assertFalse(self.poll_edits)
         self.private_start(4, payload)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM votes").fetchone()[0], 0)
         self.blocked.remove(2)
         self.private_start(2, payload)
         self.assertEqual(tuple(self.db.execute("SELECT user_id, participating FROM votes").fetchone()), (2, 1))
-        self.assertIn("Ви берете участь", self.api.call.call_args.kwargs["text"])
+        self.assertTrue(any(
+            call.args == ("sendMessage",) and call.kwargs["chat_id"] == 2
+            and "Ви берете участь" in call.kwargs["text"]
+            for call in self.api.call.call_args_list
+        ))
+        self.assertIn("Учасники: 1\n• Гість", self.poll_edits[-1]["text"])
         self.vote(2, "no")
         self.private_start(2, payload)
         self.vote(3, "yes")
         self.command("/santa_finish")
         self.assertEqual(self.bot.round(self.group["id"])["status"], "open")
         self.assertFalse(self.deliveries)
+
+    def test_existing_poll_shows_confirmed_names_and_preserves_buttons_until_closed(self):
+        self.command("/santa_start")
+        original = self.api.call.call_args.kwargs
+        self.assertIn("Учасники: 0", original["text"])
+        self.vote(2, "yes")
+        self.vote(3, "yes")
+        self.vote(2, "no")
+        self.assertIn("Учасники: 1\n• Ім'я <&>", self.poll_edits[-1]["text"])
+        self.assertEqual(self.poll_edits[-1]["message_id"], 61)
+        self.assertEqual(self.poll_edits[-1]["reply_markup"], original["reply_markup"])
+        self.vote(4, "yes")
+        self.command("/santa_finish")
+        self.assertIn("Учасники: 2", self.poll_edits[-1]["text"])
+        self.assertIn("завершено", self.poll_edits[-1]["text"])
+        self.assertEqual(self.poll_edits[-1]["reply_markup"], {"inline_keyboard": []})
+
+    def test_large_roster_keeps_the_total_within_telegram_message_length(self):
+        text = poll_text(["🎅" * 128] * 100, voting_open=True)
+        self.assertIn("Учасники: 100", text)
+        self.assertIn("Ще учасників", text)
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
 
     def test_declining_or_closing_the_round_invalidates_pending_vote(self):
         self.command("/santa_start")
